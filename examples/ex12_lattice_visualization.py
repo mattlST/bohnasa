@@ -41,6 +41,7 @@ from bohnasa import (
     FixedNFockSpace,
     Hopping,
     Interaction,
+    MomentumOperator,
     Number,
     Operator,
     density_profile,
@@ -89,9 +90,9 @@ times = np.linspace(0.0, 6.0, N_TIME)
 # Observables measured inside one time_evolution_exact_ind call: per-site
 # Number, the L^2 Correlators (Correlator(fock, j, i) = c^dag_i c_j is
 # gamma_ij), doublon operators n_i(n_i-1) as bare diagonal Operators, the
-# momentum-mode operators a^dag_k a_k assembled from Correlators with the
-# convention a_k = L^(-1/2) sum_j exp(-i k j) c_j of momentum_distribution,
-# and the bare Hopping (the bond-energy sum rule).
+# momentum-mode operators a^dag_k a_k from MomentumOperator (single source
+# of the momentum convention), and the bare Hopping (the bond-energy sum
+# rule).
 number_ops = [Number(fock, i) for i in range(L)]
 correlator_ops = [Correlator(fock, j, i) for i in range(L) for j in range(L)]
 doublon_ops = []
@@ -100,18 +101,7 @@ for i in range(L):
     occ = fock.fockArray[:, i].astype(float)
     op.matrix = sp.diags(occ * (occ - 1.0))
     doublon_ops.append(op)
-momentum_ops = []
-for mode in range(L):
-    k = 2.0 * np.pi * mode / L
-    mat = sp.csr_matrix((fock.dim, fock.dim), dtype=complex)
-    # a^dag_k a_k = (1/L) sum_ij exp(i k (i - j)) c^dag_i c_j for
-    # a_k = L^(-1/2) sum_j exp(-i k j) c_j (the momentum_distribution convention)
-    for i in range(L):
-        for j in range(L):
-            mat = mat + np.exp(1j * k * (i - j)) / L * Correlator(fock, j, i).matrix
-    op = Operator(fock)
-    op.matrix = mat
-    momentum_ops.append(op)
+momentum_ops = [MomentumOperator(fock, mode) for mode in range(L)]
 
 result = time_evolution_exact_ind(
     H, psi0, times, number_ops + correlator_ops + doublon_ops + momentum_ops + [hop]
@@ -171,7 +161,7 @@ assert 1.4 < abs(v0) < v_mono, (v0, v_mono)
 mid = N_TIME // 2
 assert np.abs(np.real(np.diag(gamma_t[mid])) - n_i_t[mid]).max() < 1e-10
 # the momentum-operator means equal the FFT of the measured gamma (same
-# convention, independent code paths): n_k = sum_ij conj(E_ki) gamma_ij E_kj
+# convention as MomentumOperator, independent code paths)
 k_vec = 2.0 * np.pi * np.arange(L) / L
 phase = np.exp(-1j * np.outer(k_vec, np.arange(L))) / np.sqrt(L)
 n_k_from_gamma = np.einsum("ki,tij,kj->tk", phase.conj(), gamma_t, phase).real

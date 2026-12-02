@@ -74,9 +74,10 @@ def _structure_from(probs, occ, profile, n_total):
 
 
 def _momentum_from_gamma(gamma, L):
-    """Diagonal of ``E^dag gamma E`` on the ring momentum grid (``E_kj`` below)."""
+    """Diagonal of ``E^dag gamma E`` for the :class:`MomentumOperator` convention."""
     k = 2.0 * np.pi * np.arange(L) / L
-    # n_k = sum_ij conj(E_ki) gamma_ij E_kj, E_kj = exp(-i k j)/sqrt(L)
+    # Fourier route to the MomentumOperator convention: E below is its
+    # plane-wave orbital matrix, applied to gamma_<c^dag_i c_j>.
     phase = np.exp(-1j * np.outer(k, np.arange(L))) / np.sqrt(L)
     return np.real(np.diag(phase.conj() @ gamma @ phase.T))
 
@@ -176,13 +177,10 @@ def orbital_occupations(state, fock):
 def momentum_distribution(state, fock):
     r"""Occupations :math:`n_k = \langle a^\dagger_k a_k\rangle` on ring momenta.
 
-    With the convention ``a_k = L^(-1/2) sum_j exp(-i k j) c_j`` at
-    ``k_n = 2 pi n / L`` (``n = 0, ..., L-1``), returns ``n_{k_n}``, shape
-    ``(L,)``. A plane-wave orbital state ``phi_j = exp(i m j)/sqrt(L)``
-    yields ``N`` at the index matching its momentum ``m`` and ``~0``
-    elsewhere; a Fock eigenstate gives the flat ``N / L``. The momentum
-    convention assumes periodic boundary conditions; it is documented, not
-    enforced.
+    State-based FFT route returning all ``L`` modes at once (shape ``(L,)``);
+    the convention itself - plane waves, momentum grid and the pbc
+    assumption - is defined once in :class:`bohnasa.MomentumOperator`.
+    Behavior is unchanged: a Fock eigenstate still gives the flat ``N / L``.
 
     Examples
     --------
@@ -395,8 +393,8 @@ class StateObservables:
         r"""Occupations :math:`n_k = \langle a^\dagger_k a_k\rangle` on ring momenta.
 
         Identical to :func:`bohnasa.observables.momentum_distribution`
-        (``a_k = L^(-1/2) sum_j exp(-i k j) c_j``; see the module function
-        for the full convention).
+        (the state-based FFT route; the convention is defined in
+        :class:`bohnasa.MomentumOperator`).
 
         Parameters
         ----------

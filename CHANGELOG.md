@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `trajectory: ...` message instead of a raw scipy error.
 
 ### Added
+- `MomentumOperator(fock, mode)` (issue #42): sparse fixed-N ring-mode
+  occupation `n_k = a^dag_k a_k`, built from `Correlator` matrices. Its class
+  docstring is the single statement of the momentum convention (plane waves,
+  momentum grid, pbc assumption); the state-based FFT route, the bound
+  observable, the heatmap and ex12 now point to it instead of restating it.
+  Verified against `momentum_distribution` on random states (measured max
+  deviation 3.3e-16), by a winding-plane-wave anchor at both chiralities
+  (max leakage 2.5e-16), and by the sum rule `sum_k n_k = N` (max residual
+  8.9e-16); ex12's hand assembly is replaced by the public class with its
+  independent einsum cross-check kept and byte-identical output.
 - `MeanFieldLattice.trajectory` accepts keyword-only `method`, `rtol` and
   `atol` (issue #46), mirroring `mean_field_flow`. Defaults stay
   `"Radau"`, `1e-9` and `1e-12`, so the default path is bit-identical.

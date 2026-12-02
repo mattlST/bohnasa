@@ -7,6 +7,8 @@ from collections.abc import Sequence
 import numpy as np
 import scipy.sparse as sp
 
+from .fock_space import FixedNFockSpace
+
 
 class Operator:
     """A quantum operator as a sparse matrix in a ``FixedNFockSpace`` basis.
@@ -178,6 +180,74 @@ class Correlator(Operator):
         self.index1 = index1
         self.index2 = index2
         self.matrix = _pair_matrix(fock, index1, index2)
+
+
+class MomentumOperator(Operator):
+    r"""One ring-mode occupation ``n_k = a^dagger_k a_k`` in the fixed-N basis.
+
+    This class is the single source of truth for the fixed-N momentum
+    convention: it assumes periodic boundary conditions (pbc, documented but
+    not enforced), uses momenta ``k_n = 2 pi n / L`` for ``n = 0, ..., L-1``
+    and plane waves
+
+    ``a_k = L^(-1/2) sum_j exp(-i k j) c_j``,
+
+    so that the mode occupation assembled here from
+    ``Correlator(fock, j, i) = c^dag_i c_j`` is
+
+    ``n_k = (1 / L) sum_(i,j) exp(i k (i - j)) c^dag_i c_j``.
+
+    The exponent sign is anchored by a winding-``m`` plane wave
+    ``phi_j = exp(i m j) / sqrt(L)``, which has occupation ``N`` at mode
+    ``m`` and zero at every other mode; the mirrored ``k -> -k`` variant
+    would report that occupation at mode ``L - m``. The matrix is Hermitian
+    by construction (the ``(i, j)`` and ``(j, i)`` terms are conjugates), so
+    no hermiticity is imposed after assembly.
+
+    Other momentum consumers point here instead of restating the
+    convention: :func:`bohnasa.momentum_distribution` is the state-based FFT
+    route for all modes at once, and ``StateObservables.momentum_distribution``
+    uses that same route on a pre-assembled correlator stack.
+
+    Parameters
+    ----------
+    fock : FixedNFockSpace
+        Basis of the system (a periodic ring, as above).
+    mode : int
+        Momentum index ``n`` of ``k_n``, must lie in ``range(L)``.
+
+    Raises
+    ------
+    TypeError
+        If ``mode`` is not an integer.
+    ValueError
+        If ``mode`` is outside ``range(L)``.
+
+    Examples
+    --------
+    >>> from bohnasa import FixedNFockSpace, MomentumOperator, fixed_n_coherent_state
+    >>> fock = FixedNFockSpace(1, 3)
+    >>> phi = np.exp(2j * np.pi * np.arange(3) / 3)
+    >>> state = fixed_n_coherent_state(fock, phi)
+    >>> [round(float(MomentumOperator(fock, m).eval_mean(state).real), 12) for m in range(3)]
+    [0.0, 1.0, 0.0]
+    """
+
+    def __init__(self, fock: FixedNFockSpace, mode: int) -> None:
+        super().__init__(fock)
+        if isinstance(mode, bool) or not isinstance(mode, numbers.Integral):
+            raise TypeError(f"MomentumOperator: mode must be an int, got {type(mode).__name__}")
+        if not 0 <= mode < self.L:
+            raise ValueError(f"MomentumOperator: mode must be in range({self.L}), got {mode}")
+        self.mode = int(mode)
+        k = 2.0 * np.pi * self.mode / self.L
+        matrix = sp.csr_matrix((self.dim, self.dim), dtype=complex)
+        for i in range(self.L):
+            for j in range(self.L):
+                matrix = (
+                    matrix + (np.exp(1j * k * (i - j)) / self.L) * Correlator(fock, j, i).matrix
+                )
+        self.matrix = matrix.tocsr()
 
 
 def bond_pairs(

@@ -11,7 +11,9 @@ growth and Krylov complexity after a quench.
 - `FixedNFockSpace` — enumerate the basis of `N` bosons on `L` sites, with
   occupation-pattern index lookup
 - second-quantized operators on sparse matrices: `Number`, `Correlator`
-  (`c_j† c_i`), `Hopping`, `Interaction`, `ChemicalPotential`
+  (`c_j† c_i`), `Hopping`, `Interaction`, `ChemicalPotential`,
+  `MomentumOperator` (one ring mode `n_k`, the momentum convention's single
+  source of truth)
 - `Hamiltonian` — generic normal-ordered 1-/2-body builder
   (`Σ t_ij c†_i c_j + Σ V_ijkl c†_i c†_j c_k c_l`) from coefficient arrays:
   inhomogeneous or non-reciprocal hopping, site-dependent on-site terms,

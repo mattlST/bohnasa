@@ -116,8 +116,7 @@ def momentum_heatmap(
 
     The same view as :func:`occupation_heatmap` for stacked
     ``momentum_distribution`` rows; the y axis is the ring momentum mode
-    index (``k_n = 2 pi n / L``, the convention of
-    :func:`bohnasa.momentum_distribution`).
+    index of the :class:`bohnasa.MomentumOperator` convention.
 
     Parameters
     ----------

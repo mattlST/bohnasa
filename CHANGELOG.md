@@ -6,6 +6,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Physics tests for bipartite bond-energy nullity on the free open chain
+  (issue #48): `U = 0`, `connections="obc"`, localized Fock initial state
+  `|N, 0, ..., 0>` - `bond_energy` vanishes to machine round-off on every
+  bond at all times (measured max 2.19e-15 over 51 samples to t = 5 at
+  L = 10, N = 5) while `bond_current` stays finite (measured max 4.587);
+  a `U = 1` contrast case breaks the nullity (measured max 2.260, ratio
+  1.0e15) so the invariant cannot pass trivially. The localized-Fock
+  chain-jet showcase from the issue is deferred: no example change lands
+  here (tracked as a follow-up comment on #48).
+
 ### Breaking
 - `MeanFieldLattice.trajectory` solver knobs are keyword-only (issue #46):
   the previously positional `method` argument now raises `TypeError`.

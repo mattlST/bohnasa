@@ -41,6 +41,12 @@ growth and Krylov complexity after a quench.
   (unregularized and symmetric-regularized conventions), and the exact
   mean-field counterpart of the dimer (`dimer_lambda`,
   `dimer_fixed_points`, `mean_field_flow`) as its classical reference line
+- `thermodynamics` — canonical ensemble from the cached eigendecomposition:
+  `partition_sum` (ground-shift convention), `free_energy`, `entropy`,
+  `specific_heat`, `thermal_observable(H, O, beta)` (Gibbs mean and
+  variance of any operator), plus the Gaussian-broadened
+  `density_of_states` and `microcanonical_entropy` `S(E) = ln Omega(E)`
+  for energy-shell selection
 - `MeanFieldLattice` — the general L-site classical mean-field (DNLS)
   engine: hand-coded flow and analytic Jacobian under `solve_ivp`,
   energy/norm-conserving trajectories, branch search for relative fixed

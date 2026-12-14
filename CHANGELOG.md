@@ -16,6 +16,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   92378 a 2L-pair bond request built 972400 sparse nonzeros instead of
   4862000. The operator-free index-arithmetic path (tier 3) is not built:
   its different summation order breaks the bit-for-bit parity contract.
+- Canonical and microcanonical thermodynamics (issue #31):
+  `bohnasa/thermodynamics.py` with `partition_sum(H, beta_range,
+  shift_ground=True)`, `free_energy`, `entropy` (single route
+  `S = beta (<H> - F)`, equivalently `-dF/dT = beta^2 dF/dbeta`),
+  `specific_heat` (`C = beta^2 Var(E)` from the eigenvalues only),
+  `thermal_observable(H, O, beta)` (Gibbs mean + variance in the cached
+  eigenbasis, complex like `eval_mean_var`) and the Gaussian-broadened
+  `density_of_states` / `microcanonical_entropy` (`S(E) = ln Omega(E)`,
+  unit-area Gaussians, `integral Omega dE = dim`) for energy-shell
+  selection (the #28 finite-temperature OTOC). The spectrum is cached on
+  `H` as `H.eigval`/`H.eigvec` exactly like `time_evolution_exact_ind`
+  (both attributes set together, so the caches interoperate).
+  Conventions are stated once in the module docstring: `k_B = 1`,
+  `beta = 1/T`, the ground shift (`Z` counts excitations, `F = -ln
+  Z/beta + E_0` undoes it - F, S, C, `<O>` and `Var` are
+  shift-invariant) and the DOS normalization. Pinned measurements:
+  ideal-gas `Z` against the analytic `-2t cos k` mode sums (N = 1,
+  L = 6: max rel dev 3.56e-15 bare / 6.66e-16 shifted; N = 2 bosonic
+  mode combinations: spectrum match 1.33e-15, `Z` 1.78e-15); the
+  finite-difference identities `d(beta F)/dbeta = <H>` (max dev
+  5.68e-09 - the issue sketch's `dF/dbeta == <H>` is dimensionally
+  inconsistent, the corrected Gibbs identity is what is pinned),
+  `beta^2 dF/dbeta = S` (2.00e-07) and `C = d<E>/dT` (5.22e-09);
+  `C` vs `beta^2 Var` 6.66e-16; `S -> 0` on the N = 2, L = 3 chain with
+  its measured nondegenerate gap 1.507903 (S(20) = 2.49e-12, Var(20) =
+  1.82e-13, Var(50) = 4.10e-33); `C >= 0` on beta in [0, 30] (observed
+  min 0.0, max 1.002727); `S(0) = ln dim` exactly; DOS sum rule 7.90e-13
+  off `dim` on a 4001-point grid with `Omega` matching an independent
+  Gaussian loop to 2.67e-15; `thermal_observable` against an `expm`
+  density matrix to 4.71e-16 (Hermitian, non-Hermitian and complex
+  probes). `specific_heat` carries a measured comment: 0.012 ms vs
+  20.0 ms per call for the `thermal_observable` route at dim = 1001
+  (x86-64, 20-call average).
 - Physics tests for bipartite bond-energy nullity on the free open chain
   (issue #48): `U = 0`, `connections="obc"`, localized Fock initial state
   `|N, 0, ..., 0>` - `bond_energy` vanishes to machine round-off on every

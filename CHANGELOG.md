@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- On-demand entry subsets for `StateObservables.one_body_density_matrix`
+  (issue #52): `pairs=` builds and evaluates only the requested `(i, j)`
+  entries via a subset CSR stack, returning a 1-D array of gamma values in
+  request order (duplicates get their own row, so order never overwrites an
+  entry). Default `pairs=None` is unchanged. Measured max deviation from the
+  full-stack route 0 (bit-for-bit) over 18 states across six bases; at dim
+  92378 a 2L-pair bond request built 972400 sparse nonzeros instead of
+  4862000. The operator-free index-arithmetic path (tier 3) is not built:
+  its different summation order breaks the bit-for-bit parity contract.
 - Physics tests for bipartite bond-energy nullity on the free open chain
   (issue #48): `U = 0`, `connections="obc"`, localized Fock initial state
   `|N, 0, ..., 0>` - `bond_energy` vanishes to machine round-off on every
@@ -45,6 +54,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   chaotic agreement degrades with the horizon.
 
 ### Changed
+- `StateObservables` builds its pair stack lazily, on the first
+  gamma-consuming call instead of in `__init__` (issue #52). Binding and
+  occupation-only calls (`density_profile`, `pair_correlation`,
+  `structure_factor`) now construct zero pair matrices and allocate zero
+  sparse nonzeros; measured warm-median bind time at dim 24310 fell from
+  1.10 s (1.14M nnz eagerly) to 0.093 ms (no stack), and at dim 92378 from
+  4.89 s (4.86M nnz) to 0.488 ms. All results stay bit-for-bit the
+  module-function results; module-level behavior and the #19 physics
+  anchors are untouched.
 - Unified sample-time semantics across the mean-field engines (issue #45):
   `MeanFieldLattice.trajectory` now accepts unsorted and duplicate sample
   times, restoring rows to the caller's order exactly like

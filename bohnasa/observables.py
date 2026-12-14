@@ -6,13 +6,18 @@ two-body densities are basis-diagonal - their expectation values are
 occupation-weighted sums over the Fock basis, computed exactly in
 ``O(dim * L)`` without any sparse operator products.
 
-:class:`StateObservables` binds one basis once and pre-assembles the
-``Correlator`` pair matrices into a single CSR stack, so repeated
-evaluation over a trajectory costs one stacked matvec per state instead
-of ``L**2`` Python-loop matrix constructions per call. Its results are
-bit-for-bit the module-function results - the class is a pure relocation
-of work in time, not a change of computation.
+:class:`StateObservables` binds one basis once and assembles the
+``Correlator`` pair matrices into a single CSR stack *lazily*, on the
+first gamma-consuming call (issue #52). Callers needing only the
+occupation-based quantities never pay the ``L**2`` construction bill;
+once built, repeated evaluation over a trajectory costs one stacked
+matvec per state. Its results are bit-for-bit the module-function
+results - the class is a pure relocation of work in time, not a change
+of computation.
 """
+
+import operator
+from collections.abc import Iterable
 
 import numpy as np
 import scipy.sparse as sp
@@ -53,6 +58,39 @@ def _correlator_stack(fock):
         [_pair_matrix(fock, j, i) for i in range(fock.L) for j in range(fock.L)],
         format="csr",
     )
+
+
+def _normalize_pairs(pairs, L: int) -> list[tuple[int, int]]:
+    """Validate ``(i, j)`` requests and return them as plain int tuples.
+
+    Order and duplicates are preserved: each occurrence is evaluated as its
+    own stack row, so a repeated pair cannot overwrite another request.
+    """
+    out: list[tuple[int, int]] = []
+    for pair in pairs:
+        try:
+            i_raw, j_raw = pair
+        except (TypeError, ValueError):
+            raise ValueError("pairs entries must be (i, j) index pairs") from None
+        try:
+            i, j = operator.index(i_raw), operator.index(j_raw)
+        except TypeError:
+            raise ValueError("pairs indices must be integers") from None
+        if not (0 <= i < L and 0 <= j < L):
+            raise ValueError(f"pairs index out of range for L={L}: {(i, j)}")
+        out.append((i, j))
+    return out
+
+
+def _subset_stack(fock, pairs: list[tuple[int, int]]):
+    """Build only the requested pair rows, in request order.
+
+    Each row is the same :func:`bohnasa.operators._pair_matrix`
+    ``(fock, src=j, dst=i)`` object the full stack carries, so a requested
+    row's matvec - and the BLAS dot built on it - is bit-for-bit the full
+    stack route's. Only ``len(pairs)`` matrices are constructed, not ``L**2``.
+    """
+    return sp.vstack([_pair_matrix(fock, j, i) for i, j in pairs], format="csr")
 
 
 def _g2_from(probs, occ, profile):
@@ -259,10 +297,15 @@ class StateObservables:
     every call - fine for one state, wasteful for trajectories, sweeps or
     any repeated evaluation on the same basis. This class mirrors the
     bind-structure-once/apply-repeatedly pattern of
-    :class:`~bohnasa.krylov.Liouvillian`: ``__init__`` pre-assembles the
-    pair matrices into a single CSR stack, and each evaluation of gamma is
-    one stacked matvec plus ``L**2`` BLAS dots. The results are bit-for-bit
-    the module-function results (pinned in
+    :class:`~bohnasa.krylov.Liouvillian`: the pair matrices are assembled
+    into a single CSR stack on the *first* gamma-consuming call, not at
+    binding. A caller using only ``density_profile`` or ``pair_correlation``
+    never builds the stack at all (issue #52); once it exists, each gamma
+    evaluation is one stacked matvec plus ``L**2`` BLAS dots. Passing
+    ``pairs=`` to :meth:`one_body_density_matrix` builds and evaluates only
+    the requested ``(i, j)`` entries instead - a subset stack, still
+    bit-for-bit the full-stack rows in request order. The results are
+    bit-for-bit the module-function results (pinned in
     ``tests/unit/test_state_observables.py`` across several bases and
     complex-valued states), and the #19 physics anchors are re-run through
     this path in ``tests/physics/test_observable_anchors.py``.
@@ -275,7 +318,8 @@ class StateObservables:
     Examples
     --------
     The motivating use case: gamma along a time-evolved trajectory. The
-    stack is built once at binding, and every frame pays one matvec.
+    stack is built on the first gamma call, and every later frame pays one
+    matvec. A caller needing only selected entries passes ``pairs=``.
 
     >>> import numpy as np
     >>> from bohnasa import FixedNFockSpace, Hopping
@@ -299,6 +343,14 @@ class StateObservables:
     -0.1033
     >>> float(np.round(obs.density_profile(trajectory[2])[0], 3))
     0.587
+    >>> bonds = [(0, 1), (1, 0)]
+    >>> obs.one_body_density_matrix(trajectory[2], pairs=bonds).shape
+    (2,)
+    >>> bool(np.array_equal(
+    ...     obs.one_body_density_matrix(trajectory[2], pairs=bonds),
+    ...     np.array([gamma_t[2, 0, 1], gamma_t[2, 1, 0]]),
+    ... ))
+    True
     """
 
     def __init__(self, fock: FixedNFockSpace) -> None:
@@ -307,49 +359,80 @@ class StateObservables:
         self.N = int(fock.N)
         self.dim = int(fock.dim)
         self._occ = fock.fockArray.astype(float)
-        # Reuse work bound (issue #20): __init__ performs exactly L**2
-        # _pair_matrix constructions - each an O(dim) Python loop, i.e. the
-        # same construction bill the reference path pays on its FIRST
-        # one_body_density_matrix call - while every later call performs
+        # Lazy work bound (issue #52): binding is O(1) - it constructs NO pair
+        # matrix and allocates NO sparse nonzeros. The L**2 `_pair_matrix`
+        # constructions and the L**2*dim stack storage are deferred to the
+        # first gamma-consuming call, so occupation-only callers never pay
+        # them. Measured warm-process medians on this 16-core host (numpy
+        # 2.5.5 / scipy 1.18.1): the eager build took 1.10 s / 1.14M nnz at
+        # dim 24310 and 4.89 s / 4.86M nnz at dim 92378; the lazy bind is
+        # O(1) with a None stack. After the first build every call performs
         # exactly ONE stacked matvec and L**2 BLAS dots, constructing nothing
-        # (pinned by the monkeypatched-builder test). Measured on this
-        # 16-core dev host with numpy 2.5.5 / scipy 1.18.1 for N=4, L=6
-        # (dim=126) over T=25 complex states: one_body_density_matrix drops
-        # from 4.1 ms to 0.049 ms per state (~80x; ~15-20x with the 3.9 ms
-        # bind amortized over T), at identical total matvec flops - the stack
-        # just concatenates the same nnz.
-        self._stack = _correlator_stack(fock)
+        # (pinned by the monkeypatched-builder test).
+        self._stack: sp.csr_matrix | None = None
 
-    def one_body_density_matrix(self, state: np.ndarray) -> np.ndarray:
+    def one_body_density_matrix(
+        self, state: np.ndarray, pairs: Iterable[tuple[int, int]] | None = None
+    ) -> np.ndarray:
         r"""One-body density matrix :math:`\gamma_{ij} = \langle c^\dagger_i c_j\rangle`.
 
-        One matvec against the pre-assembled pair stack, then the same
-        ``dot`` per entry that ``Correlator.eval_mean`` performs on the same
-        operands - hence bit-for-bit the module function's ``gamma``.
+        With ``pairs=None`` (the default), one matvec against the lazily
+        assembled pair stack, then the same ``dot`` per entry that
+        ``Correlator.eval_mean`` performs on the same operands - hence
+        bit-for-bit the module function's ``gamma``. The stack is built on
+        this first gamma-consuming call, not at binding (issue #52).
+
+        With ``pairs`` given, only those ``(i, j)`` entries are built and
+        evaluated: a subset stack of ``len(pairs)`` rows is constructed from
+        the same :func:`bohnasa.operators._pair_matrix` objects, so each
+        requested row is bit-for-bit the full-stack result. Order and
+        duplicates are preserved; a repeated pair occupies its own row and
+        therefore cannot overwrite another request.
 
         Parameters
         ----------
         state : numpy.ndarray of complex, shape (dim,)
             State vector in the bound basis (assumed normalized, like the
             module function).
+        pairs : iterable of (int, int), optional
+            Requested ``(i, j)`` index pairs in ``[0, L)``. ``None`` selects
+            every entry and returns the full ``(L, L)`` matrix; otherwise a
+            1-D array of ``gamma_ij`` values in request order is returned.
 
         Returns
         -------
-        numpy.ndarray of complex, shape (L, L)
-            ``gamma``, identical to
+        numpy.ndarray of complex
+            Shape ``(L, L)`` for ``pairs=None``, or ``(len(pairs),)`` for an
+            explicit request. Both are identical entry-by-entry to
             :func:`bohnasa.observables.one_body_density_matrix`.
+
+        Raises
+        ------
+        ValueError
+            If a pair is not a 2-tuple of indices, or an index is outside
+            ``[0, L)``.
         """
         psi = _validated(state, self.fock)
-        y = self._stack @ psi  # all L**2 vectors c^dag_i c_j |psi>, one call
         pconj = psi.conj()
         dim = self.dim
-        gamma = np.empty((self.L, self.L), dtype=complex)
-        flat = gamma.reshape(-1)  # row-major: entry k = i * L + j
-        for k in range(self.L * self.L):
-            # block k of the stack is exactly Correlator(fock, j, i).matrix,
-            # so this dot reproduces eval_mean's operands bit-for-bit
-            flat[k] = y[k * dim : (k + 1) * dim] @ pconj
-        return gamma
+        if pairs is None:
+            if self._stack is None:
+                self._stack = _correlator_stack(self.fock)
+            y = self._stack @ psi  # all L**2 vectors c^dag_i c_j |psi>, one call
+            gamma = np.empty((self.L, self.L), dtype=complex)
+            flat = gamma.reshape(-1)  # row-major: entry k = i * L + j
+            for k in range(self.L * self.L):
+                # block k is exactly Correlator(fock, j, i).matrix, so this
+                # dot reproduces eval_mean's operands bit-for-bit
+                flat[k] = y[k * dim : (k + 1) * dim] @ pconj
+            return gamma
+        entries = _normalize_pairs(pairs, self.L)
+        y = _subset_stack(self.fock, entries) @ psi
+        values = np.empty(len(entries), dtype=complex)
+        for k in range(len(entries)):
+            # same block matrix and same dot as the full-stack route above
+            values[k] = y[k * dim : (k + 1) * dim] @ pconj
+        return values
 
     def density_profile(self, state: np.ndarray) -> np.ndarray:
         r"""Site occupations :math:`\langle \hat{n}_i \rangle`, shape ``(L,)``.

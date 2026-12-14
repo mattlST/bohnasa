@@ -7,6 +7,7 @@ from .operators import *
 from .otoc import *
 from .sectors import *
 from .states import *
+from .thermodynamics import *
 from .time_evolution import *
 from .twa import *
 from .visualization import *

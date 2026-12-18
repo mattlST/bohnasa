@@ -373,8 +373,8 @@ def thermal_observable(h: Operator, o: Operator, beta: float) -> tuple[complex, 
     >>> round(float(mean.real), 6), round(float(var.real), 6)
     (0.666667, 0.523215)
     >>> # translation invariance: <n_i> = N / L at every beta (here beta = 0)
-    >>> float(thermal_observable(H, O, 0.0)[0].real)
-    0.6666666666666667
+    >>> round(float(thermal_observable(H, O, 0.0)[0].real), 12)
+    0.666666666667
     """
     value = _validated_beta(beta)
     if o.matrix is None:

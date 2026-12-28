@@ -21,16 +21,48 @@ Liouville-space assembly. ``curve`` and ``commuted`` remain pure-state
 probes; generic (non-Gibbs) density-matrix evolution is out of scope.
 The classical reference line for the growth rates is
 :mod:`bohnasa.mean_field.dimer`.
+
+Growth-exponent conventions (stated once here, pinned by
+``tests/physics/test_otoc_crossover.py``). :func:`otoc_growth_exponent` returns
+the OLS log-slope ``lambda`` of a curve ``C(t) ~ exp(lambda t)`` together with a
+95% Student-t confidence interval. :func:`growth_crossover` reports the exponent
+of ``sqrt(C)``, i.e. half that log-slope - the convention of
+``bohnasa.twa`` and ``examples/ex14_twa_semiclassical.py``, in which the
+early-time 2*lambda_s to lambda_s transition of a wave packet localized at the
+hyperbolic fixed point is measured (thesis Sec. 4, Phys. Rev. E 108, 024216).
+
+For the ``L = 2`` dimer, ``hbar_eff = 1 / N`` enters exclusively through the
+particle number of the fixed-N Fock shell and the quarter-circle coupling
+``one_body = -2 cos(theta)``, ``onsite_u = sin(theta) / N`` (i.e.
+``U = 2 sin(theta) / N``), exactly as in :mod:`bohnasa.mean_field.dimer` and
+:mod:`bohnasa.twa`: the classical flow is N-independent while the canonical
+bracket is ``{phi, s} = 2 / N = 2 hbar_eff``. The probe state is the
+number-projected coherent state centered on the (0, pi) off-phase saddle of
+:func:`bohnasa.dimer_fixed_points`, and ``O = (n_0 - n_1) / 2``.
 """
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 import scipy.linalg as sla
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
+from scipy import stats
 
-from .operators import Operator
+from .fock_space import FixedNFockSpace
+from .mean_field import dimer_lambda
+from .operators import Hamiltonian, Number, Operator
+from .states import fixed_n_coherent_state
 
-__all__ = ["SquaredCommutator"]
+__all__ = [
+    "GrowthCrossover",
+    "SquaredCommutator",
+    "dimer_otoc_model",
+    "growth_crossover",
+    "otoc_growth_exponent",
+]
 
 # Auto-dispatch threshold for the dense eigensolve fallback. It bounds the
 # one-shot O(dim^3) LAPACK cost, measured on the non-tridiagonal 2-particle
@@ -463,3 +495,335 @@ class SquaredCommutator:
                 d = d * col[None, :]
             out[i] = float(np.sum(np.abs(d) ** 2))
         return out
+
+
+# Fraction of the positive-C time span used by window="early".
+_EARLY_FRACTION = 0.4
+# Student-t confidence level of otoc_growth_exponent's interval.
+_CONFIDENCE = 0.95
+
+
+def otoc_growth_exponent(
+    times: np.ndarray,
+    c: np.ndarray,
+    window: Literal["early"] | tuple[float, float] = "early",
+) -> tuple[float, float]:
+    """Exponential growth rate of a positive curve and its confidence interval.
+
+    Fits ``log C(t) = a + lambda t`` by ordinary least squares on the selected
+    window and returns ``(lambda, ci)``: the log-slope of ``C`` and the half
+    width of its 95% confidence interval. Statistical convention (stated once
+    for the whole crossover API): ``ci = t_{0.975, n-2} * sqrt(SSR / (n-2) / Sxx)``
+    with ``SSR`` the residual sum of squares, ``Sxx = sum((t - tbar)^2)`` and
+    ``n`` the number of fitted points - the Student-t OLS interval with ``n-2``
+    degrees of freedom, assuming independent homoscedastic Gaussian errors in
+    ``log C`` (multiplicative noise in ``C``). It quantifies fit uncertainty on
+    noisy data; for an exact deterministic ED curve it reflects only residual
+    curvature, not an ensemble or sampling error.
+
+    Parameters
+    ----------
+    times : numpy.ndarray
+        Strictly increasing, finite one-dimensional sample times.
+    c : numpy.ndarray
+        Nonnegative curve ``C(t)`` of the same shape as ``times``; only
+        strictly positive points enter the log fit.
+    window : {"early"} or tuple of float, default "early"
+        Fit interval in the units of ``times``. ``"early"`` is the first
+        ``0.4`` of the positive-``C`` time span, from the first positive point
+        ``t_start`` to ``t_start + 0.4 * (t_end - t_start)`` (where ``t_end``
+        is the last positive point); this picks out the pre-saturation growth
+        region without needing a model-specific time scale. An explicit
+        ``(t0, t1)`` selects the closed interval ``[t0, t1]``.
+
+    Returns
+    -------
+    lambda : float
+        OLS log-slope of ``C`` (the exponent in ``C ~ exp(lambda t)``).
+    ci : float
+        Half width of the 95% Student-t confidence interval of ``lambda``.
+
+    Raises
+    ------
+    ValueError
+        If ``times``/``c`` are not matching finite 1-D arrays, ``times`` is
+        not strictly increasing, ``c`` is negative, ``window`` is invalid, or
+        fewer than four positive points fall inside the fit window.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from bohnasa import dimer_lambda, otoc_growth_exponent
+    >>> lam = dimer_lambda(1.35)
+    >>> t = np.linspace(0.0, 3.0, 61)
+    >>> clean = np.exp(lam * t)
+    >>> float(np.round(otoc_growth_exponent(t, clean)[0], 10))
+    0.9706166375
+    >>> noisy = clean * np.exp(0.02 * np.random.default_rng(3402).standard_normal(t.size))
+    >>> round(otoc_growth_exponent(t, noisy, window=(0.0, 1.2))[0], 4)
+    0.9578
+    >>> round(otoc_growth_exponent(t, noisy)[1], 4)  # automatic "early" window
+    0.0199
+    """
+    t = np.asarray(times, dtype=float)
+    y = np.asarray(c, dtype=float)
+    if t.ndim != 1 or y.ndim != 1 or t.shape != y.shape:
+        raise ValueError(
+            f"otoc_growth_exponent: times and c must be 1-D arrays of equal shape, "
+            f"got {t.shape} and {y.shape}"
+        )
+    if t.size < 4 or not np.all(np.isfinite(t)) or not np.all(np.isfinite(y)):
+        raise ValueError("otoc_growth_exponent: times and c must be finite with at least 4 points")
+    if not np.all(np.diff(t) > 0):
+        raise ValueError("otoc_growth_exponent: times must be strictly increasing")
+    if np.any(y < 0.0):
+        raise ValueError("otoc_growth_exponent: c must be nonnegative")
+
+    pos = np.flatnonzero(y > 0.0)
+    if pos.size < 4:
+        raise ValueError("otoc_growth_exponent: need at least 4 positive c points")
+    if window == "early":
+        t_start, t_end = t[pos[0]], t[pos[-1]]
+        t0, t1 = float(t_start), float(t_start + _EARLY_FRACTION * (t_end - t_start))
+    elif isinstance(window, (tuple, list)) and len(window) == 2 and np.all(np.isfinite(window)):
+        t0, t1 = float(window[0]), float(window[1])
+        if t0 >= t1:
+            raise ValueError(f"otoc_growth_exponent: window must have t0 < t1, got {window!r}")
+    else:
+        raise ValueError(
+            f"otoc_growth_exponent: window must be 'early' or (t0, t1), got {window!r}"
+        )
+
+    mask = (t >= t0) & (t <= t1) & (y > 0.0)
+    x, ly = t[mask], np.log(y[mask])
+    n = x.size
+    if n < 4:
+        raise ValueError(
+            f"otoc_growth_exponent: window {(t0, t1)} contains {n} positive points, need >= 4"
+        )
+    xbar, ybar = x.mean(), ly.mean()
+    sxx = float(np.sum((x - xbar) ** 2))
+    if sxx == 0.0:
+        raise ValueError("otoc_growth_exponent: window times are degenerate")
+    slope = float(np.sum((x - xbar) * (ly - ybar)) / sxx)
+    resid = ly - (ybar + slope * (x - xbar))
+    s2 = float(np.sum(resid**2) / (n - 2))
+    ci = float(stats.t.ppf(0.5 * (1.0 + _CONFIDENCE), n - 2) * np.sqrt(s2 / sxx))
+    return slope, ci
+
+
+def dimer_otoc_model(theta: float, n_particles: int) -> tuple[SquaredCommutator, np.ndarray]:
+    """Exact fixed-N dimer OTOC probe at the (0, pi) off-phase saddle.
+
+    Implements the quarter-circle dimer of :mod:`bohnasa.mean_field.dimer`
+    with ``hbar_eff = 1 / N``: ``J = cos(theta)``, ``U = 2 sin(theta) / N``
+    (``one_body = -2 J``, ``onsite_u = sin(theta) / N`` in ``Hamiltonian``
+    conventions), probe ``O = (n_0 - n_1) / 2`` and the number-projected
+    coherent state at amplitudes ``(1, -1) / sqrt(2)``. The corresponding
+    classical mean-field point is ``(s, phi) = (0, pi)``, the hyperbolic
+    off-phase saddle with stability exponent :func:`bohnasa.dimer_lambda`
+    (zero for ``tan(theta) <= 2``).
+
+    Parameters
+    ----------
+    theta : float
+        Quarter-circle coupling angle.
+    n_particles : int
+        Total particle number ``N >= 2``; ``hbar_eff = 1 / N``.
+
+    Returns
+    -------
+    SquaredCommutator
+        Bound quantum OTOC evaluator (dim ``N + 1``, tridiagonal Hamiltonian).
+    numpy.ndarray of complex
+        Saddle coherent state of shape ``(N + 1,)``.
+
+    Raises
+    ------
+    ValueError
+        If ``theta`` is not finite or ``n_particles`` is not an integer >= 2.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from bohnasa import dimer_otoc_model
+    >>> sc, psi = dimer_otoc_model(1.35, 8)
+    >>> sc.dim, round(float(np.vdot(psi, psi).real), 10)
+    (9, 1.0)
+    >>> round(float(sc.curve(psi, np.array([0.0, 0.5]))[0]), 10)
+    0.0
+    """
+    th = float(theta)
+    if not np.isfinite(th):
+        raise ValueError(f"dimer_otoc_model: theta must be finite, got {theta}")
+    if isinstance(n_particles, bool) or not isinstance(n_particles, (int, np.integer)):
+        raise ValueError(f"dimer_otoc_model: n_particles must be an integer, got {n_particles!r}")
+    n = int(n_particles)
+    if n < 2:
+        raise ValueError(f"dimer_otoc_model: n_particles must be >= 2, got {n}")
+    fock = FixedNFockSpace(n, 2)
+    hop = np.array([[0.0, -2.0 * np.cos(th)], [-2.0 * np.cos(th), 0.0]])
+    hamiltonian = Hamiltonian(fock, one_body=hop, onsite_u=np.sin(th) / n)
+    op = (Number(fock, 0) - Number(fock, 1)) * 0.5
+    psi = fixed_n_coherent_state(fock, np.array([1.0, -1.0]) / np.sqrt(2.0))
+    return SquaredCommutator(hamiltonian, op), psi
+
+
+@dataclass(frozen=True)
+class GrowthCrossover:
+    """Output of :func:`growth_crossover`: sqrt-C exponents across hbar_eff.
+
+    All exponent arrays are half the log-slope of ``C`` (i.e. the exponent of
+    ``sqrt(C)``); ``ci_early``/``ci_late`` are the corresponding halved 95%
+    confidence intervals from :func:`otoc_growth_exponent`. ``lambda_s`` is the
+    unchanged classical reference :func:`bohnasa.dimer_lambda`.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from bohnasa import GrowthCrossover, growth_crossover
+    >>> res = growth_crossover(1.35, [1 / 8, 1 / 16], np.linspace(0.001, 3.5, 200))
+    >>> isinstance(res, GrowthCrossover), bool(np.all(np.diff(res.lambda_late) > 0))
+    (True, True)
+    """
+
+    hbar_eff: np.ndarray
+    n_particles: np.ndarray
+    lambda_early: np.ndarray
+    ci_early: np.ndarray
+    lambda_late: np.ndarray
+    ci_late: np.ndarray
+    lambda_s: float
+    early_window: tuple[float, float]
+    late_window: tuple[float, float]
+
+
+def growth_crossover(
+    theta: float,
+    hbar_eff_range: Sequence[float] | np.ndarray,
+    times: np.ndarray,
+    *,
+    model: Callable[[int], tuple[SquaredCommutator, np.ndarray]] | None = None,
+    early_window: tuple[float, float] = (0.4, 0.7),
+    late_window: tuple[float, float] = (1.0, 3.0),
+) -> GrowthCrossover:
+    r"""Sweep ``hbar_eff = 1 / N`` and extract the early/late sqrt-C exponents.
+
+    For the dimer above the pitchfork (``tan(theta) > 2``), a wave packet
+    localized at the ``(0, pi)`` saddle grows first with sqrt-C exponent
+    ``2 * lambda_s`` (before the leaking time ``tau_L ~ alpha log(N) / lambda_s``)
+    and then with ``lambda_s`` (before the Ehrenfest time
+    ``tau_E = log(N) / lambda_s``); the kink between the two sharpens as
+    ``hbar_eff -> 0``. At a fixed early window the exponent therefore stays
+    near ``2 * lambda_s`` (with only the small finite-window curvature of the
+    exact curve), while the later pre-Ehrenfest window approaches
+    ``lambda_s`` monotonically from below as ``hbar_eff -> 0``: this is the
+    ``2 lambda_s -> lambda_s`` crossover that resolves the conflicting
+    literature values. There is no monotone fixed-time descent from
+    ``2 lambda_s`` to ``lambda_s`` in ``hbar_eff`` at fixed ``t``: decreasing
+    ``hbar_eff`` pushes ``tau_L`` to *later* times, so the crossover is sharp
+    in time and not a step in ``hbar_eff`` at a fixed clock time.
+
+    ``hbar_eff`` enters only through the integer particle number
+    ``N = 1 / hbar_eff`` of the fixed-N shell (see :func:`dimer_otoc_model`
+    and :mod:`bohnasa.twa`); no new quantization is introduced. ``model``
+    defaults to :func:`dimer_otoc_model(theta, N)` and may be replaced by a
+    callable ``N -> (SquaredCommutator, state)`` for a custom fixed-N family.
+
+    Parameters
+    ----------
+    theta : float
+        Quarter-circle coupling angle with ``dimer_lambda(theta) > 0``.
+    hbar_eff_range : sequence of float
+        Positive effective Planck constants whose reciprocals are integers
+        ``N >= 2`` (e.g. ``[1/8, 1/16, 1/32]``).
+    times : numpy.ndarray
+        Strictly increasing time grid used for every curve; it must cover
+        both ``early_window`` and ``late_window`` with enough points.
+    model : callable, optional
+        Factory ``N -> (SquaredCommutator, state)``; default is the dimer
+        builder :func:`dimer_otoc_model` bound to ``theta``.
+    early_window : tuple of float, default (0.4, 0.7)
+        Time interval for the ``2 * lambda_s`` side, passed to
+        :func:`otoc_growth_exponent`.
+    late_window : tuple of float, default (1.0, 3.0)
+        Time interval for the ``lambda_s`` side, passed to
+        :func:`otoc_growth_exponent`.
+
+    Returns
+    -------
+    GrowthCrossover
+        Swept ``hbar_eff`` / ``n_particles``, early and late sqrt-C exponents
+        with their 95% confidence intervals, and ``lambda_s``.
+
+    Raises
+    ------
+    ValueError
+        If ``theta`` is not unstable, ``hbar_eff_range`` contains a value
+        whose inverse is not an integer ``N >= 2``, or either fit window is
+        invalid / underpopulated on ``times``.
+
+    Examples
+    --------
+    >>> import numpy as np
+    >>> from bohnasa import dimer_lambda, growth_crossover
+    >>> t = np.linspace(0.001, 3.5, 200)
+    >>> res = growth_crossover(1.35, [1 / 8, 1 / 16, 1 / 32], t)
+    >>> round(res.lambda_s, 4)
+    0.9706
+    >>> [float(np.round(v, 4)) for v in res.lambda_early]
+    [1.9171, 1.9611, 1.9908]
+    >>> [float(np.round(v, 4)) for v in res.lambda_late]
+    [0.4884, 0.6247, 0.7134]
+    """
+    th = float(theta)
+    lam_s = dimer_lambda(th)
+    if not np.isfinite(th) or lam_s <= 0.0:
+        raise ValueError(
+            "growth_crossover: theta must be in the unstable regime "
+            f"(dimer_lambda > 0), got {theta}"
+        )
+    hbar = np.asarray(hbar_eff_range, dtype=float)
+    if hbar.ndim != 1 or hbar.size == 0 or not np.all(np.isfinite(hbar)) or np.any(hbar <= 0.0):
+        raise ValueError("growth_crossover: hbar_eff_range must be a nonempty 1-D positive array")
+    ns = 1.0 / hbar
+    ns_int = np.rint(ns)
+    if not np.all(np.abs(ns - ns_int) <= 1e-8 * np.maximum(1.0, ns_int)) or np.any(ns_int < 2):
+        raise ValueError(
+            "growth_crossover: every 1 / hbar_eff must be an integer N >= 2 "
+            "(hbar_eff = 1 / N for the fixed-N dimer)"
+        )
+    n_particles = ns_int.astype(int)
+    t = np.asarray(times, dtype=float)
+    if t.ndim != 1 or t.size < 4 or not np.all(np.isfinite(t)) or not np.all(np.diff(t) > 0):
+        raise ValueError("growth_crossover: times must be finite and strictly increasing (1-D)")
+
+    def default_builder(n: int) -> tuple[SquaredCommutator, np.ndarray]:
+        """Bind theta to the dimer model factory."""
+        return dimer_otoc_model(th, n)
+
+    builder = default_builder if model is None else model
+
+    early, late, ci_e, ci_l = [], [], [], []
+    for n in n_particles:
+        sc, psi = builder(int(n))
+        curve = sc.curve(psi, t)
+        # otoc_growth_exponent fits log C; the crossover convention of twa.py
+        # and ex14 is the exponent of sqrt(C) = 0.5 * log C.
+        lam_e, ce = otoc_growth_exponent(t, curve, early_window)
+        lam_l, cl = otoc_growth_exponent(t, curve, late_window)
+        early.append(0.5 * lam_e)
+        ci_e.append(0.5 * ce)
+        late.append(0.5 * lam_l)
+        ci_l.append(0.5 * cl)
+    return GrowthCrossover(
+        hbar_eff=hbar.copy(),
+        n_particles=n_particles,
+        lambda_early=np.array(early),
+        ci_early=np.array(ci_e),
+        lambda_late=np.array(late),
+        ci_late=np.array(ci_l),
+        lambda_s=lam_s,
+        early_window=(float(early_window[0]), float(early_window[1])),
+        late_window=(float(late_window[0]), float(late_window[1])),
+    )

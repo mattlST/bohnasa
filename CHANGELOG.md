@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Early-time OTOC growth-rate crossover API (issue #34):
+  `otoc_growth_exponent(times, c, window="early")` fits `log C` by OLS and
+  returns `(lambda, ci)` with a 95% Student-t interval (`n-2` degrees of
+  freedom, residual-based, assuming homoscedastic Gaussian noise in
+  `log C`); `dimer_otoc_model(theta, n_particles)` builds the fixed-N dimer
+  OTOC probe at the `(0, pi)` off-phase saddle, and
+  `growth_crossover(theta, hbar_eff_range, times, ...)` sweeps
+  `hbar_eff = 1 / N` returning `GrowthCrossover` with early and late
+  sqrt-C exponents (half the log-slope of `C`, the
+  `2 lambda_s -> lambda_s` convention of `bohnasa.twa` and
+  `examples/ex14_twa_semiclassical.py`) alongside the unchanged
+  `dimer_lambda(theta)`. `hbar_eff` enters only through `N` in the existing
+  fixed-N shell (`one_body = -2 cos(theta)`, `onsite_u = sin(theta) / N`,
+  `{phi, s} = 2 / N`), requiring integer `1 / hbar_eff`; no new
+  quantization is introduced. Measured at `theta = 1.35`,
+  `lambda_s = 0.970617`, `N = 8..1024`: early window `(0.4, 0.7)` gives
+  `1.91357..2.02311` (within `+4.22%` of `2 lambda_s`), late window
+  `(1.0, 3.0)` rises monotonically `0.48655..0.99287` toward `lambda_s`
+  (within `+2.29%` at `N = 1024`), and their gap `1.42703..1.03024`
+  approaches `lambda_s`. Synthetic `C = exp(lambda_s t)` is recovered to
+  `1e-12`; 200 fixed-seed log-normal-noise realizations (`sigma = 0.02`)
+  give 95%-CI coverage `0.965`, max `|dev| = 0.034199` against max CI
+  `0.036041`. On exact ED curves the residual CI reflects fit noise rather
+  than finite-window curvature (`ci_late = 0.006327` vs systematic offset
+  `0.022252` at `N = 1024`); because the leaking time grows as
+  `log(1 / hbar_eff)`, the `2 lambda_s -> lambda_s` crossover sharpens in
+  *time* as `hbar_eff -> 0` instead of appearing as a monotone
+  fixed-clock-time step in `hbar_eff`.
 - On-demand entry subsets for `StateObservables.one_body_density_matrix`
   (issue #52): `pairs=` builds and evaluates only the requested `(i, j)`
   entries via a subset CSR stack, returning a 1-D array of gamma values in

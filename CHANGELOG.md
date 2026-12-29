@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Symplectic fixed-step splittings for the mean-field lattice flow (issue #38):
+  `bohnasa/mean_field/symplectic.py` implements the exact-sub-flow DNLS
+  split - the momentum-space hop sub-flow diagonalized once from the
+  engine's own adjacency (inheriting the documented `L = 2` PBC double
+  count) and the on-site twist `phi_j -> exp(-i u n_j dt) phi_j` with the
+  engine's `u` - composed as `strang` (half twist / full hop / half
+  twist, second order) and `yoshida4` (Yoshida threefold, fourth order).
+  `MeanFieldLattice.trajectory` gains the allowlist entries
+  `method="strang"` / `"yoshida4"` and a new keyword-only `dt=None`
+  (required and positive for the splittings, rejected for the adaptive
+  methods; `rtol`/`atol` are unused by them), plus the step-map API
+  `symplectic_step(z, dt, method=...)` and its exact analytic Jacobian
+  `symplectic_step_jacobian`: the state map is nonlinear (the twist
+  angle follows `n_j`), so the matrix `M` of `M.T @ Omega @ M = Omega`
+  is a separate call. All new knobs are keyword-only with unchanged
+  defaults, so the default Radau path is not breaking - and is
+  bit-identical (sha256 of default trajectories on three fixed sample
+  grids equal before/after this change; Lyapunov, dimer and example
+  anchors unchanged). Pinned measurements: symplecticity defect
+  8.9e-16 (strang) / 3.1e-15 (yoshida4) on the exact Jacobian, 6.6e-10 /
+  1.3e-09 on the finite-difference matrix built by propagating basis
+  vectors (exact-vs-FD agreement 4.2e-10 / 8.8e-10); energy `ptp(H)`
+  over `T = 100/300/1000` at `dt = 0.05` flat at 5.74e-04 (strang) and
+  3.92e-07 (yoshida4) against Radau's secular 1.73e-09 -> 8.10e-09;
+  observed convergence orders 2.002 / 3.990 against a tight Radau
+  reference; shell `ptp` over the same runs 8.9e-11 / 3.0e-10
+  (per-application round-off only) against Radau's 5.4e-09; the
+  decoupled `c = 0` closed form reproduced to 1.3e-15.
 - On-demand entry subsets for `StateObservables.one_body_density_matrix`
   (issue #52): `pairs=` builds and evaluates only the requested `(i, j)`
   entries via a subset CSR stack, returning a 1-D array of gamma values in

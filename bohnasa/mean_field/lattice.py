@@ -27,7 +27,14 @@ in :mod:`bohnasa.mean_field`), equivalently
 ``i dphi_j/dt = dH / dconjugate(phi_j)`` (Gross-Pitaevskii / DNLS). Both
 ``H`` and the norm are conserved along exact solutions; the
 analytic Jacobian ``D(Omega grad H) = Omega Hess H`` is supplied to
-``scipy.integrate.solve_ivp`` (default ``method="Radau"``).
+``scipy.integrate.solve_ivp`` (default ``method="Radau"``). Besides that
+adaptive path, :meth:`MeanFieldLattice.trajectory` drives the exact
+sub-flow splittings ``method="strang"`` / ``"yoshida4"`` with a fixed
+``dt`` (issue #38, :mod:`bohnasa.mean_field.symplectic`), and
+:meth:`MeanFieldLattice.symplectic_step` exposes one such step as a map:
+both sub-flows are Hamiltonian, so these maps are symplectic to machine
+precision and conserve the shell to round-off; they never use
+``rtol``/``atol``.
 
 Fixed points. Because the flow carries a global ``U(1)`` phase, the
 physically meaningful stationary objects are *relative* fixed points:
@@ -57,7 +64,8 @@ import numpy as np
 import scipy.optimize as sopt
 from scipy.integrate import solve_ivp
 
-from .solver import check_sample_times, check_solver_knobs, solve_samples
+from .solver import INTEGRATION_METHODS, check_sample_times, check_solver_knobs, solve_samples
+from .symplectic import SPLITTING_METHODS, _SplittingStepper, check_split_dt
 
 __all__ = ["MeanFieldLattice"]
 
@@ -197,6 +205,9 @@ class MeanFieldLattice:
                     # neighbour twice, matching the dimer roll-sum convention
                     adj[j, k] += 1.0
         self._adj = adj
+        # Exact-sub-flow stepper (issue #38), built on first use so the
+        # default adaptive path never pays for the momentum diagonalization.
+        self._split: _SplittingStepper | None = None
 
     @property
     def L(self) -> int:
@@ -399,8 +410,9 @@ class MeanFieldLattice:
         method: str = "Radau",
         rtol: float = _DEFAULT_SOLVER_RTOL,
         atol: float = _DEFAULT_SOLVER_ATOL,
+        dt: float | None = None,
     ) -> np.ndarray:
-        """Integrate the flow with ``solve_ivp`` (analytic-Jacobian Radau).
+        """Integrate the flow with ``solve_ivp`` (default) or an exact splitting.
 
         Parameters
         ----------
@@ -411,21 +423,33 @@ class MeanFieldLattice:
             starts at ``max(0, min(times))`` with ``z0`` at that time; times
             at or below it report ``z0``.
         method : str, keyword-only, default "Radau"
-            Integration scheme, one of ``"DOP853"``, ``"RK23"``, ``"RK45"``,
-            ``"Radau"``, ``"BDF"``, ``"LSODA"``. Radau is the anchor-pinned
-            reference; implicit schemes receive the analytic Jacobian,
-            explicit Runge-Kutta schemes do not. At the default tolerances
-            all listed schemes agree with Radau to better than 3e-5 on
-            stable, regular and chaotic probe orbits up to ``t = 40``
-            (measured max state deviation 3.8e-09 ... 2.9e-05); chaotic
-            agreement degrades with the horizon (RK23/BDF 7.1e-07 at
-            ``t = 20``, 3.2e-06 at ``t = 40``).
+            Integration scheme: one of ``"DOP853"``, ``"RK23"``, ``"RK45"``,
+            ``"Radau"``, ``"BDF"``, ``"LSODA"``, or one of the fixed-step
+            exact sub-flow splittings ``"strang"`` and ``"yoshida4"``
+            (:mod:`bohnasa.mean_field.symplectic`, issue #38). Radau is the
+            anchor-pinned reference; implicit schemes receive the analytic
+            Jacobian, explicit Runge-Kutta schemes do not. At the default
+            tolerances all listed solve_ivp schemes agree with Radau to
+            better than 3e-5 on stable, regular and chaotic probe orbits up
+            to ``t = 40`` (measured max state deviation 3.8e-09 ... 2.9e-05);
+            chaotic agreement degrades with the horizon (RK23/BDF 7.1e-07 at
+            ``t = 20``, 3.2e-06 at ``t = 40``). The splittings advance by
+            ``dt``, ignore ``rtol``/``atol`` and are symplectic to machine
+            precision; they approximate the same flow (measured second-order
+            convergence, order fit 2.002 for ``"strang"`` against a tight
+            Radau reference, tests/physics).
         rtol : float, keyword-only, default 1e-9
             Relative integration tolerance handed to ``solve_ivp``; the
             default is the accuracy point pinned by the trajectory and
-            Lyapunov anchors.
+            Lyapunov anchors. Unused by the splitting methods.
         atol : float, keyword-only, default 1e-12
-            Absolute integration tolerance (same rationale).
+            Absolute integration tolerance (same rationale). Unused by the
+            splitting methods.
+        dt : float, keyword-only, default None
+            Fixed step size of the splitting methods: required and positive
+            for ``method="strang"`` / ``"yoshida4"``, rejected for the
+            ``solve_ivp`` methods (which stay adaptive and carry no step
+            size).
 
         Returns
         -------
@@ -443,10 +467,29 @@ class MeanFieldLattice:
         (33, 4)
         >>> float(np.ptp([lat.hamiltonian(z) for z in traj])) < 1e-9
         True
+        >>> split = lat.trajectory(start, np.linspace(0.0, 4.0, 33), method="strang", dt=0.1)
+        >>> split.shape
+        (33, 4)
+        >>> float(np.ptp([lat.hamiltonian(z) for z in split])) < 1e-3
+        True
+        >>> float(np.abs(split - traj).max()) < 1e-2   # same flow, O(dt^2) gap
+        True
         """
         z0 = self._state(z0)
         times = check_sample_times(times, prefix="trajectory")
-        check_solver_knobs(method, rtol, atol, prefix="trajectory")
+        split_dt: float | None = None
+        if method in SPLITTING_METHODS:
+            split_dt = check_split_dt(dt, prefix="trajectory")
+        elif method in INTEGRATION_METHODS:
+            check_solver_knobs(method, rtol, atol, prefix="trajectory")
+            if dt is not None:
+                raise ValueError(
+                    f"trajectory: dt is only for the fixed-step methods {SPLITTING_METHODS}"
+                )
+        else:
+            raise ValueError(
+                f"trajectory: method must be one of {INTEGRATION_METHODS + SPLITTING_METHODS}"
+            )
         start = max(0.0, float(times.min()))
         order = np.argsort(times)
         targets = times[order]
@@ -458,18 +501,170 @@ class MeanFieldLattice:
             # sorted targets and restore the caller's rows via np.unique's
             # inverse index (the flow-side convention of issue #45).
             unique, inverse = np.unique(targets[future], return_inverse=True)
-            samples = solve_samples(
-                self._rhs,
-                z0,
-                (start, float(targets[-1])),
-                unique,
-                method=method,
-                rtol=rtol,
-                atol=atol,
-                jac=self._jac,
-                prefix="trajectory",
-            )
+            if split_dt is not None:
+                samples = self._split_samples(z0, start, unique, method=method, dt=split_dt)
+            else:
+                samples = solve_samples(
+                    self._rhs,
+                    z0,
+                    (start, float(targets[-1])),
+                    unique,
+                    method=method,
+                    rtol=rtol,
+                    atol=atol,
+                    jac=self._jac,
+                    prefix="trajectory",
+                )
             out[order[future]] = samples[inverse]
+        return out
+
+    def symplectic_step(
+        self,
+        z: Sequence[float] | np.ndarray,
+        dt: float,
+        *,
+        method: str = "strang",
+    ) -> np.ndarray:
+        r"""One fixed-step splitting map ``z -> M(z)`` (issue #38).
+
+        Applies a single exact-sub-flow composition of :mod:`bohnasa.mean_field.symplectic`.
+        Both sub-flows are exact Hamiltonian flows, so ``M`` is symplectic
+        and, because the twist rotates each site, conserves the shell
+        ``sum_j n_j = L`` to round-off. ``M`` is *nonlinear* (the twist
+        angle follows ``n_j``): the state map is returned here, and its
+        derivative - the matrix ``M`` of ``M.T @ Omega @ M = Omega`` - is
+        :meth:`symplectic_step_jacobian`.
+
+        Parameters
+        ----------
+        z : array_like
+            Current state, length ``2L``.
+        dt : float
+            Step size; must be positive and finite.
+        method : {"strang", "yoshida4"}, keyword-only, default "strang"
+            Composition scheme; see :mod:`bohnasa.mean_field.symplectic`.
+
+        Returns
+        -------
+        numpy.ndarray
+            The stepped state ``M(z)``, length ``2L``.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> lat = MeanFieldLattice(2, 1.35)
+        >>> z = np.array([1.3, -0.6, 0.2, 0.4])
+        >>> z1 = lat.symplectic_step(z, 0.1)
+        >>> z1.shape
+        (4,)
+        >>> float(abs(lat.particle_number(z1) - lat.particle_number(z))) < 1e-14
+        True
+        """
+        state, step_dt = self._check_step_call(z, dt, method, prefix="symplectic_step")
+        return self._stepper().step(state, step_dt, method)
+
+    def symplectic_step_jacobian(
+        self,
+        z: Sequence[float] | np.ndarray,
+        dt: float,
+        *,
+        method: str = "strang",
+    ) -> np.ndarray:
+        r"""Exact Jacobian ``DM(z)`` of :meth:`symplectic_step`, shape ``(2L, 2L)``.
+
+        The derivative of one composition step, obtained by differentiating
+        each exact sub-flow analytically and chaining them along the step
+        schedule. This is the matrix the symplecticity identity is checked
+        on: ``DM.T @ Omega @ DM = Omega`` holds to round-off (measured
+        8.9e-16 for ``"strang"``, 3.1e-15 for ``"yoshida4"``, tests), and
+        the implementation is cross-checked against central differences of
+        :meth:`symplectic_step` (measured agreement 4.2e-10 / 8.8e-10).
+
+        Parameters
+        ----------
+        z : array_like
+            Current state, length ``2L``; the map is nonlinear, so the
+            Jacobian depends on it.
+        dt : float
+            Step size; must be positive and finite.
+        method : {"strang", "yoshida4"}, keyword-only, default "strang"
+            Composition scheme; see :mod:`bohnasa.mean_field.symplectic`.
+
+        Returns
+        -------
+        numpy.ndarray
+            The ``(2L, 2L)`` Jacobian matrix.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> lat = MeanFieldLattice(2, 1.35)
+        >>> z = np.array([1.3, -0.6, 0.2, 0.4])
+        >>> jac = lat.symplectic_step_jacobian(z, 0.1)
+        >>> omega = np.block([[np.zeros((2, 2)), np.eye(2)], [-np.eye(2), np.zeros((2, 2))]])
+        >>> float(np.abs(jac.T @ omega @ jac - omega).max()) < 1e-14
+        True
+        """
+        state, step_dt = self._check_step_call(z, dt, method, prefix="symplectic_step_jacobian")
+        return self._stepper().step_jacobian(state, step_dt, method)
+
+    def _stepper(self) -> _SplittingStepper:
+        """Lazily built exact-sub-flow stepper (internal).
+
+        Built on first use: the default adaptive path never pays for the
+        momentum diagonalization (see the ``__init__`` comment).
+        """
+        if self._split is None:
+            self._split = _SplittingStepper(self._adj, self._c, self._u, self._mu)
+        return self._split
+
+    def _check_step_call(
+        self,
+        z: Sequence[float] | np.ndarray,
+        dt: object,
+        method: str,
+        *,
+        prefix: str,
+    ) -> tuple[np.ndarray, float]:
+        """Shared validation of the step-map methods (internal).
+
+        State first (``_state`` semantics), then the method allowlist, then
+        the ``dt`` knob - the message prefixes follow the shared plumbing
+        style of :mod:`bohnasa.mean_field.solver`.
+        """
+        state = self._state(z)
+        if method not in SPLITTING_METHODS:
+            raise ValueError(f"{prefix}: method must be one of {SPLITTING_METHODS}")
+        return state, check_split_dt(dt, prefix=prefix)
+
+    def _split_samples(
+        self,
+        z0: np.ndarray,
+        start: float,
+        targets: np.ndarray,
+        *,
+        method: str,
+        dt: float,
+    ) -> np.ndarray:
+        """Fixed-step splitting run to sorted unique ``targets`` (internal).
+
+        Full ``dt`` steps from ``start``; at most one partial step lands
+        each sample on its target, so every applied map is an exact
+        sub-flow composition (hence symplectic) and the sample-time
+        semantics of :meth:`trajectory` are preserved for fixed steps too.
+        """
+        stepper = self._stepper()
+        out = np.empty((len(targets), self.dim))
+        z = z0
+        t = start
+        for i, target in enumerate(targets):
+            while target - t >= dt:
+                z = stepper.step(z, dt, method)
+                t += dt
+            if t < target:
+                z = stepper.step(z, float(target - t), method)
+                t = target
+            out[i] = z
         return out
 
     def fixed_points(

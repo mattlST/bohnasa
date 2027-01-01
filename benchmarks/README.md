@@ -49,3 +49,25 @@ The `eig-dense` O(dim^3) growth (0.14 s at 861 vs 7.0 s at 2080) versus the
 776 MB at 2926) - the numbers quoted in `bohnasa/otoc.py` (0.18/2.5/5.0/
 16.6 s) reproduce within ~15 % under these conditions; a single-threaded
 run measures several times lower, hence the load/threading caveat there.
+
+## large_l_scaling.py
+
+Fixed-N basis, targeted symmetry-sector, restricted-block and Lanczos sweep
+scaling probe (issue #69), including the symmetry-reduced sector observables
+on the unit-filling Bose-Hubbard ring:
+
+    python benchmarks/large_l_scaling.py
+    python benchmarks/large_l_scaling.py --L 10,12 --u 0,4,8
+
+Observed on a 16-core x86-64 host (numpy 2.5.4, scipy 1.18.1, CPython 3.14.4,
+2027-01-01), `--L 12 --u 0,4,8`, total 73.7 s, peak RSS 3.15 GB:
+
+    L  N  dim       sector  basis_s  sector_s  hop_s  restrict_s
+    12 11  705432    29624   0.508    1.709     0.791  0.384
+    12 12 1352078    56822   0.937    3.363     1.680  0.947
+    12 13 2496144   104468   1.818    6.378     3.126  2.121
+
+The L=12 sweep at U/J = 0, 4, 8 reused the ``H_hop`` / ``H_int`` blocks:
+energies -24.00000000, -11.05443188, -5.89984371, charge gaps (0, 0.38542024,
+2.77626522), all with residual <= 2.34e-9; the six sector observables were
+evaluated at every point (2.68-2.72 s per point).

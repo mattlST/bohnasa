@@ -125,3 +125,37 @@ def test_restrict_requires_matrix():
     bare = bohnasa.Operator(fock)
     with pytest.raises(ValueError, match="no matrix"):
         sectors.restrict(bare, sectors.labels[0])
+
+
+@pytest.mark.parametrize(
+    "connections,labels",
+    [
+        ("pbc", [bohnasa.SectorLabel(0, 1)]),
+        ("pbc", [bohnasa.SectorLabel(-1, None), bohnasa.SectorLabel(3, -1)]),
+        ("pbc", [bohnasa.SectorLabel(0, 1), bohnasa.SectorLabel(0, 1)]),
+        ("obc", [bohnasa.SectorLabel(0, -1)]),
+    ],
+)
+def test_targeted_sectors_match_full_construction(connections, labels):
+    fock = bohnasa.FixedNFockSpace(4, 6)
+    full = bohnasa.SymmetrySectors(fock, connections=connections)
+    target = bohnasa.SymmetrySectors(fock, connections=connections, labels=labels)
+    expected_order = [label for label in full.labels if label in set(labels)]
+    assert target.labels == expected_order
+    for label in target.labels:
+        assert np.array_equal(target.isometry(label).toarray(), full.isometry(label).toarray())
+
+
+def test_targeted_sectors_validate_labels():
+    fock = bohnasa.FixedNFockSpace(2, 3)
+    sectors = bohnasa.SymmetrySectors(fock, connections="pbc")
+    assert sectors.labels == bohnasa.SymmetrySectors(fock, "pbc").labels
+    for bad in (
+        [bohnasa.SectorLabel(7, None)],
+        [bohnasa.SectorLabel(1, 1)],
+        [bohnasa.SectorLabel(0, None)],
+    ):
+        with pytest.raises(ValueError, match="unknown sector"):
+            bohnasa.SymmetrySectors(fock, connections="pbc", labels=bad)
+    with pytest.raises(ValueError, match="unknown sector"):
+        bohnasa.SymmetrySectors(fock, connections="obc", labels=[bohnasa.SectorLabel(1, None)])

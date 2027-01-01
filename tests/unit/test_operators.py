@@ -50,6 +50,23 @@ def test_correlator_is_annihilate_create(fock53):
         assert np.count_nonzero(M[:, index]) == 1
 
 
+def test_all_correlator_pairs_match_explicit_bookkeeping(fock53):
+    L = fock53.L
+    for src in range(L):
+        for dst in range(L):
+            dense = np.zeros((fock53.dim, fock53.dim))
+            for col, state in enumerate(fock53.fockSpace):
+                if state[src] == 0:
+                    continue
+                occ = list(state)
+                occ[src] -= 1
+                occ[dst] += 1
+                dense[fock53.dict[tuple(occ)], col] = np.sqrt(state[src] * occ[dst])
+            np.testing.assert_array_equal(
+                bohnasa.Correlator(fock53, src, dst).matrix.toarray(), dense
+            )
+
+
 def test_eval_mean_matches_vdot(fock53):
     rng = np.random.default_rng(5)
     psi = rng.normal(size=fock53.dim) + 1j * rng.normal(size=fock53.dim)

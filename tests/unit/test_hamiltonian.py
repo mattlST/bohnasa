@@ -118,6 +118,35 @@ def test_quartic_that_cannot_act_builds_the_empty_branch():
     assert built.matrix.nnz == 0
 
 
+def test_quartic_builder_matches_explicit_bookkeeping_for_all_index_patterns():
+    fock = bohnasa.FixedNFockSpace(2, 3)
+    L = fock.L
+    for i in range(L):
+        for j in range(L):
+            for k in range(L):
+                for ell in range(L):
+                    V = np.zeros((L, L, L, L))
+                    V[i, j, k, ell] = 1.0
+                    built = bohnasa.Hamiltonian(fock, two_body=V).matrix.toarray()
+                    reference = np.zeros((fock.dim, fock.dim))
+                    for col, state in enumerate(fock.fockSpace):
+                        occ = list(state)
+                        amp = 1.0
+                        for site in (ell, k):
+                            if occ[site] == 0:
+                                amp = 0.0
+                                break
+                            amp *= np.sqrt(occ[site])
+                            occ[site] -= 1
+                        if amp == 0.0:
+                            continue
+                        for site in (j, i):
+                            amp *= np.sqrt(occ[site] + 1)
+                            occ[site] += 1
+                        reference[fock.dict[tuple(occ)], col] = amp
+                    np.testing.assert_allclose(built, reference, atol=1e-15)
+
+
 def test_composes_with_operator_dunders(fock33):
     onsite = bohnasa.Hamiltonian(fock33, onsite_u=1.0)
     diag = bohnasa.Hamiltonian(fock33, one_body=np.eye(3) * 0.5)

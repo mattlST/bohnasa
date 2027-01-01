@@ -28,3 +28,16 @@ def test_dict_is_consistent_inverse_of_fockspace():
     assert len(fock.dict) == fock.dim
     for index, state in enumerate(fock.fockSpace):
         assert fock.dict[state] == index
+
+
+def test_lexicographic_basis_order_is_preserved():
+    fock = bohnasa.FixedNFockSpace(2, 3)
+    assert fock.fockSpace == [
+        (0, 0, 2),
+        (0, 1, 1),
+        (0, 2, 0),
+        (1, 0, 1),
+        (1, 1, 0),
+        (2, 0, 0),
+    ]
+    assert np.array_equal(fock.fockArray, np.array(fock.fockSpace))

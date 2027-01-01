@@ -7,7 +7,7 @@ from collections.abc import Sequence
 import numpy as np
 import scipy.sparse as sp
 
-from .fock_space import FixedNFockSpace
+from .fock_space import FixedNFockSpace, _rank_occupations
 
 
 class Operator:
@@ -141,29 +141,31 @@ class Number(Operator):
         self.matrix = sp.diags(fock.fockArray[:, self.index], dtype=float)
 
 
+def _pair_transitions(fock, src, dst):
+    """COO entries ``(rows, cols, vals)`` of ``c^dag_dst c_src``."""
+    n_src = fock.fockArray[:, src]
+    cols = np.flatnonzero(n_src)
+    if cols.size == 0:
+        return np.empty(0, dtype=int), cols, np.empty(0, dtype=float)
+    target = fock.fockArray[cols].copy()
+    target[:, src] -= 1
+    target[:, dst] += 1
+    vals = np.sqrt(n_src[cols] * target[:, dst])
+    rows = _rank_occupations(fock, target)
+    return rows, cols, vals
+
+
 def _pair_matrix(fock, src, dst):
     """Sparse matrix of the transition operator ``c^dag_dst c_src``.
 
     Built in the fixed-N Fock basis with rows = output states,
     cols = input states, amplitudes ``sqrt(n_src * (n_dst + 1))``.
     """
-    rows = []
-    cols = []
-    vals = []
-    for x in fock.fockSpace:
-        n_src = x[src]
-        if n_src == 0:
-            continue
-        occ = list(x)
-        occ[src] -= 1
-        occ[dst] += 1
-        vals.append(np.sqrt(n_src * occ[dst]))
-        rows.append(fock.dict[tuple(occ)])
-        cols.append(fock.dict[x])
-    if not rows:
+    rows, cols, vals = _pair_transitions(fock, src, dst)
+    if rows.size == 0:
         return sp.csr_matrix((fock.dim, fock.dim), dtype=float)
     return sp.coo_matrix(
-        (np.array(vals), (np.array(rows), np.array(cols))),
+        (vals, (rows, cols)),
         shape=(fock.dim, fock.dim),
     ).tocsr()
 
@@ -395,30 +397,24 @@ def _quartic_matrix(fock, i, j, k, ell):
     create at ``j``, then ``i`` - occupation bookkeeping is exact for
     coinciding indices (``k == l`` needs ``n_l >= 2`` etc. automatically).
     """
-    rows = []
-    cols = []
-    vals = []
-    for col, x in enumerate(fock.fockSpace):
-        occ = list(x)
-        amp = 1.0
-        for site in (ell, k):
-            if occ[site] == 0:
-                amp = 0.0
-                break
-            amp *= np.sqrt(occ[site])
-            occ[site] -= 1
-        if amp == 0.0:
-            continue
-        for site in (j, i):
-            amp *= np.sqrt(occ[site] + 1)
-            occ[site] += 1
-        rows.append(fock.dict[tuple(occ)])
-        cols.append(col)
-        vals.append(amp)
-    if not rows:
+    occ = fock.fockArray
+    count_l = occ[:, ell]
+    count_k = occ[:, k] - (k == ell)
+    cols = np.flatnonzero((count_l > 0) & (count_k > 0))
+    if cols.size == 0:
         return sp.csr_matrix((fock.dim, fock.dim), dtype=float)
+    amp = np.sqrt(count_l[cols])
+    amp = amp * np.sqrt(count_k[cols])
+    amp = amp * np.sqrt(occ[cols, j] - (j == ell) - (j == k) + 1)
+    amp = amp * np.sqrt(occ[cols, i] - (i == ell) - (i == k) + (i == j) + 1)
+    target = occ[cols].copy()
+    target[:, ell] -= 1
+    target[:, k] -= 1
+    target[:, j] += 1
+    target[:, i] += 1
+    rows = _rank_occupations(fock, target)
     return sp.coo_matrix(
-        (np.array(vals), (np.array(rows), np.array(cols))),
+        (amp, (rows, cols)),
         shape=(fock.dim, fock.dim),
     ).tocsr()
 

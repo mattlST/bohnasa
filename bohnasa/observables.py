@@ -23,7 +23,8 @@ import numpy as np
 import scipy.sparse as sp
 
 from .fock_space import FixedNFockSpace
-from .operators import Correlator, _pair_matrix
+from .operators import Correlator, _pair_matrix, _pair_transitions
+from .sectors import SectorLabel, SymmetrySectors
 
 __all__ = [
     "one_body_density_matrix",
@@ -33,6 +34,7 @@ __all__ = [
     "pair_correlation",
     "structure_factor",
     "StateObservables",
+    "SectorObservables",
 ]
 
 
@@ -124,6 +126,49 @@ def _natural_occupations(gamma):
     """Descending eigenvalues of the Hermitian one-body density matrix."""
     nu = np.linalg.eigvalsh(gamma)
     return nu.real[::-1]
+
+
+def _pair_expectation(state, fock, src, dst):
+    """Expectation ``<state| c^dag_dst c_src |state>`` without a sparse matrix."""
+    rows, cols, vals = _pair_transitions(fock, src, dst)
+    if rows.size == 0:
+        return 0j
+    return complex(np.vdot(state[rows], vals * state[cols]))
+
+
+def _pbc_gamma(state, fock, reflection):
+    """One-body density matrix from translation- (and reflection-) inequivalent entries."""
+    L = fock.L
+    probs = np.abs(state) ** 2
+    values = [complex(float(probs @ fock.fockArray[:, 0]), 0.0)]
+    dmax = L // 2 if reflection else L - 1
+    for d in range(1, dmax + 1):
+        val = _pair_expectation(state, fock, d, 0)
+        if reflection:
+            # parity eigenstate: gamma_{0,d} is real and gamma_{0,L-d}=gamma_{0,d}
+            val = complex(val.real, 0.0)
+        values.append(val)
+    vals = np.asarray(values, dtype=complex)
+    idx = np.arange(L)
+    d = (idx[None, :] - idx[:, None]) % L
+    if reflection:
+        return vals[np.minimum(d, (L - d) % L)]
+    return vals[d]
+
+
+def _obc_gamma(state, fock):
+    """One-body density matrix from reflection-inequivalent entries only."""
+    L = fock.L
+    gamma = np.empty((L, L), dtype=complex)
+    for i in range(L):
+        for j in range(L):
+            mi, mj = L - 1 - i, L - 1 - j
+            if (mi, mj) < (i, j):
+                continue
+            val = _pair_expectation(state, fock, j, i)
+            gamma[i, j] = val
+            gamma[mi, mj] = val
+    return gamma
 
 
 def one_body_density_matrix(state, fock):
@@ -534,3 +579,98 @@ class StateObservables:
         psi = _validated(state, self.fock)
         probs = np.abs(psi) ** 2
         return _structure_from(probs, self._occ, probs @ self._occ, self.fock.N)
+
+
+class SectorObservables:
+    """State-resolved observables for a state in one symmetry sector.
+
+    Mirrors the six :class:`StateObservables` quantities but accepts a state
+    vector in the sector basis (dimension ``sectors.dim(label)``). States are
+    lifted to the full basis only for the occupation-diagonal observables;
+    the one-body density matrix is assembled from translation-/reflection-
+    inequivalent pairs on periodic rings, avoiding the full ``L**2`` pair
+    stack. Values agree with :class:`StateObservables` on the lifted state up
+    to floating round-off.
+
+    Parameters
+    ----------
+    sectors : SymmetrySectors
+        Symmetry decomposition containing ``label``.
+    label : SectorLabel
+        Sector of the accepted state vectors.
+
+    Attributes
+    ----------
+    fock : FixedNFockSpace
+        Full fixed-N basis.
+    label : SectorLabel
+        Bound sector label.
+    L, N, dim : int
+        Ring/chain size, particle number, and sector dimension.
+
+    Examples
+    --------
+    >>> fock = FixedNFockSpace(2, 3)
+    >>> sectors = SymmetrySectors(fock, connections="pbc", labels=[SectorLabel(0, 1)])
+    >>> obs = SectorObservables(sectors, SectorLabel(0, 1))
+    >>> state = np.zeros(obs.dim, dtype=complex)
+    >>> state[0] = 1.0
+    >>> np.round(obs.density_profile(state), 12)
+    array([0.66666667, 0.66666667, 0.66666667])
+    >>> np.round(obs.structure_factor(state), 12)
+    array([0., 2., 2.])
+    """
+
+    def __init__(self, sectors: SymmetrySectors, label: SectorLabel) -> None:
+        self.sectors = sectors
+        self.label = label
+        self.fock = sectors.fock
+        self.L = int(self.fock.L)
+        self.N = int(self.fock.N)
+        isometry = sectors.isometry(label)
+        self.dim = int(isometry.shape[1])
+        self._full = StateObservables(self.fock)
+
+    def _validated(self, state: np.ndarray) -> np.ndarray:
+        state = np.asarray(state, dtype=complex)
+        if state.shape != (self.dim,):
+            raise ValueError(
+                f"SectorObservables: state must have shape ({self.dim},), got {state.shape}"
+            )
+        return state
+
+    def _lifted(self, state: np.ndarray) -> np.ndarray:
+        return self.sectors.lift(self._validated(state), self.label)
+
+    def one_body_density_matrix(self, state: np.ndarray) -> np.ndarray:
+        r"""One-body density matrix :math:`\gamma_{ij} = \langle c^\dagger_i c_j\rangle`.
+
+        For periodic sectors the matrix is reconstructed from the ``L`` (or
+        ``L/2 + 1`` with reflection parity) inequivalent correlations instead
+        of building all ``L**2`` pair matrices; open chains use reflection
+        orbits only.
+        """
+        psi = self._lifted(state)
+        if self.sectors.periodic:
+            return _pbc_gamma(psi, self.fock, reflection=self.label.parity is not None)
+        return _obc_gamma(psi, self.fock)
+
+    def density_profile(self, state: np.ndarray) -> np.ndarray:
+        """Site occupations :math:`\\langle \\hat{n}_i \\rangle`, shape ``(L,)``."""
+        return self._full.density_profile(self._lifted(state))
+
+    def orbital_occupations(self, state: np.ndarray) -> np.ndarray:
+        """Natural-orbital occupations (eigenvalues of gamma, descending)."""
+        return _natural_occupations(self.one_body_density_matrix(state))
+
+    def momentum_distribution(self, state: np.ndarray) -> np.ndarray:
+        """Ring momentum occupations :math:`n_k`."""
+        return _momentum_from_gamma(self.one_body_density_matrix(state), self.L)
+
+    def pair_correlation(self, state: np.ndarray) -> np.ndarray:
+        """Normal-ordered pair correlation matrix :math:`G2_{ij}`."""
+        return self._full.pair_correlation(self._lifted(state))
+
+    def structure_factor(self, state: np.ndarray) -> np.ndarray:
+        """Static structure factor :math:`S(k)`."""
+        return self._full.structure_factor(self._lifted(state))

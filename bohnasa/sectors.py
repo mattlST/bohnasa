@@ -9,6 +9,7 @@ operator can be restricted to a block of size ``~dim/L`` and solved (or Lanczos-
 recursed) independently. See https://github.com/mattlST/bohnasa/issues/13.
 """
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -74,18 +75,25 @@ class SymmetrySectors:
         Boundary conditions defining the symmetry group: ``pbc`` gives
         dihedral ``(k, parity)`` sectors, ``obc`` reflection-parity sectors
         only.
+    labels : iterable of SectorLabel, optional
+        Restrict construction to these sectors (default: all sectors). The
+        requested labels are validated against the symmetry group and built
+        in canonical order; duplicate requests are ignored. This avoids
+        constructing unused isometries, which dominates the cost at large
+        ring sizes.
 
     Attributes
     ----------
     labels : list of SectorLabel
-        Sectors with nonzero dimension, ordered ``(0, +1), (0, -1), (1), (-1),
-        (2), (-2), ...`` and ending at ``(L/2, +1), (L/2, -1)`` for even ``L``.
-        ``obc`` yields ``(0, +1), (0, -1)``.
+        Built sectors with nonzero dimension, ordered ``(0, +1), (0, -1),
+        (1), (-1), (2), (-2), ...`` and ending at ``(L/2, +1), (L/2, -1)``
+        for even ``L``. ``obc`` yields ``(0, +1), (0, -1)``.
 
     Raises
     ------
     ValueError
-        If ``connections`` is not a recognized boundary-condition string.
+        If ``connections`` is not a recognized boundary-condition string, or
+        a requested label is not a sector of this symmetry group.
 
     Examples
     --------
@@ -96,9 +104,19 @@ class SymmetrySectors:
     ['(k=0, p=+1)', '(k=1)', '(k=-1)']
     >>> [sectors.dim(label) for label in sectors.labels]
     [2, 2, 2]
+    >>> target = SymmetrySectors(fock, connections="pbc", labels=[SectorLabel(0, 1)])
+    >>> [str(label) for label in target.labels]
+    ['(k=0, p=+1)']
+    >>> target.dim(SectorLabel(0, 1))
+    2
     """
 
-    def __init__(self, fock: FixedNFockSpace, connections: str = "pbc") -> None:
+    def __init__(
+        self,
+        fock: FixedNFockSpace,
+        connections: str = "pbc",
+        labels: Iterable[SectorLabel] | None = None,
+    ) -> None:
         if connections in ("pbc", "periodic"):
             periodic = True
         elif connections in ("obc", "open"):
@@ -110,17 +128,52 @@ class SymmetrySectors:
         self._periodic = periodic
         self._isometries: dict[SectorLabel, sp.csc_matrix] = {}
         self._labels: list[SectorLabel] = []
+        self._requested: set[SectorLabel] | None = (
+            None if labels is None else self._validate_labels(labels, periodic)
+        )
 
         if periodic:
             self._build_pbc()
         else:
             self._build_obc()
 
+    def _validate_labels(self, labels: Iterable[SectorLabel], periodic: bool) -> set[SectorLabel]:
+        L = self._fock.L
+        allowed: list[SectorLabel] = []
+        if periodic:
+            for k in _momenta(L):
+                if _is_self_inverse(k, L):
+                    allowed.extend((SectorLabel(k, 1), SectorLabel(k, -1)))
+                else:
+                    allowed.append(SectorLabel(k, None))
+        else:
+            allowed.extend((SectorLabel(0, 1), SectorLabel(0, -1)))
+
+        requested: set[SectorLabel] = set()
+        for label in labels:
+            if not isinstance(label, SectorLabel) or label not in allowed:
+                raise ValueError(
+                    f"unknown sector {label!r}; labels are available for L={L} "
+                    f"with connections={'pbc' if periodic else 'obc'}"
+                )
+            requested.add(label)
+        return requested
+
     # -- public API ---------------------------------------------------------
 
     @property
+    def fock(self) -> FixedNFockSpace:
+        """The full fixed-N basis decomposed into sectors."""
+        return self._fock
+
+    @property
+    def periodic(self) -> bool:
+        """Whether the symmetry group includes translations (periodic ring)."""
+        return self._periodic
+
+    @property
     def labels(self) -> list[SectorLabel]:
-        """The sectors of this decomposition, in canonical order."""
+        """The built sectors of this decomposition, in canonical order."""
         return list(self._labels)
 
     def dim(self, label: SectorLabel) -> int:
@@ -159,6 +212,20 @@ class SymmetrySectors:
         """
         return self._get(label).conj().T @ np.asarray(state, dtype=complex)
 
+    def lift(self, state: np.ndarray, label: SectorLabel) -> np.ndarray:
+        """Lift a sector-basis state vector to the full fixed-N basis.
+
+        Inverse of :meth:`to_sector` on the sector subspace: the isometry has
+        orthonormal columns, so norms and operator expectations are preserved.
+        """
+        u = self._get(label)
+        state = np.asarray(state, dtype=complex)
+        if state.shape != (u.shape[1],):
+            raise ValueError(
+                f"lift: state must have shape ({u.shape[1]},) for sector {label}, got {state.shape}"
+            )
+        return np.asarray(u @ state).ravel()
+
     # -- construction -------------------------------------------------------
 
     def _get(self, label: SectorLabel) -> sp.csc_matrix:
@@ -185,57 +252,75 @@ class SymmetrySectors:
         self._isometries[label] = u
         self._labels.append(label)
 
-    def _orbit_columns(
-        self, orbit: list[tuple[int, ...]], k: int, period: int
-    ) -> dict[int, complex]:
+    def _orbit_columns(self, orbit: list[int], k: int, period: int) -> dict[int, complex]:
         """Symmetry-adapted orbit vector ``|n; k>`` as a row-index/value dict."""
         theta = -2j * np.pi * k / self._fock.L
-        return {
-            self._fock.dict[roll]: np.exp(theta * a) / np.sqrt(period)
-            for a, roll in enumerate(orbit)
-        }
+        return {row: np.exp(theta * a) / np.sqrt(period) for a, row in enumerate(orbit)}
 
     def _build_pbc(self) -> None:
         fock = self._fock
         L = fock.L
+        requested = self._requested
 
-        # Translation orbits with their period (the length of the orbit) and
-        # the location of the mirrored representative inside the orbit table.
-        orbits: list[list[tuple[int, ...]]] = []
+        # Translation orbits stored as basis indices (no second tuple-keyed
+        # dict); the historical representative order is unchanged.
+        orbits: list[list[int]] = []
         periods: list[int] = []
-        index_of: dict[tuple[int, ...], tuple[int, int]] = {}
-        for state in fock.fockSpace:
-            if state in index_of:
+        orbit_of = np.full(fock.dim, -1, dtype=np.int64)
+        for index, state in enumerate(fock.fockSpace):
+            if orbit_of[index] != -1:
                 continue
-            rolls = [tuple(np.roll(state, a)) for a in range(L)]
-            period = next(a for a in range(1, L + 1) if rolls[a % L] == state)
-            orbit = list(rolls[:period])
-            for a, roll in enumerate(orbit):
-                index_of[roll] = (len(orbits), a)
+            orbit_states = [state]
+            for a in range(1, L):
+                roll = state[-a:] + state[:-a]
+                if roll == state:
+                    break
+                orbit_states.append(roll)
+            orbit = [fock.dict[roll] for roll in orbit_states]
+            orbit_id = len(orbits)
+            for row in orbit:
+                orbit_of[row] = orbit_id
             orbits.append(orbit)
-            periods.append(period)
-
-        mirror_of = [index_of[tuple(reversed(orbit[0]))] for orbit in orbits]
+            periods.append(len(orbit))
 
         def compatible(k: int, period: int) -> bool:
             return (k * period) % L == 0
+
+        mirror_of: list[tuple[int, int]] | None = None
 
         for k in _momenta(L):
             if not _is_self_inverse(k, L):
                 # Generic sectors: every compatible orbit is one basis vector.
                 # The reflection maps this sector onto its -k partner instead
                 # of onto itself, so parity is not a quantum number here.
+                label = SectorLabel(k, None)
+                if requested is not None and label not in requested:
+                    continue
                 columns = [
                     self._orbit_columns(orbit, k, period)
                     for orbit, period in zip(orbits, periods, strict=True)
                     if compatible(k, period)
                 ]
-                self._add_sector(SectorLabel(k, None), columns)
+                self._add_sector(label, columns)
                 continue
 
             # Self-inverse momenta (k = 0, and k = L/2 for even L) split
             # further by reflection parity.
-            for parity in (1, -1):
+            parities = [
+                parity
+                for parity in (1, -1)
+                if requested is None or SectorLabel(k, parity) in requested
+            ]
+            if not parities:
+                continue
+            if mirror_of is None:
+                mirror_of = []
+                for orbit in orbits:
+                    state = fock.fockSpace[orbit[0]]
+                    mirror_index = fock.dict[tuple(reversed(state))]
+                    mirror_orbit = int(orbit_of[mirror_index])
+                    mirror_of.append((mirror_orbit, orbits[mirror_orbit].index(mirror_index)))
+            for parity in parities:
                 parity_columns: list[dict[int, complex]] = []
                 paired: set[int] = set()
                 for i, (orbit, period) in enumerate(zip(orbits, periods, strict=True)):
@@ -260,21 +345,28 @@ class SymmetrySectors:
 
     def _build_obc(self) -> None:
         fock = self._fock
-        seen: set[tuple[int, ...]] = set()
-        columns: dict[int, list[dict[int, complex]]] = {1: [], -1: []}
-        for state in fock.fockSpace:
-            if state in seen:
+        requested = self._requested
+        parities = [
+            parity for parity in (1, -1) if requested is None or SectorLabel(0, parity) in requested
+        ]
+        seen = np.zeros(fock.dim, dtype=bool)
+        columns: dict[int, list[dict[int, complex]]] = {parity: [] for parity in parities}
+        for index, state in enumerate(fock.fockSpace):
+            if seen[index]:
                 continue
             mirrored = tuple(reversed(state))
-            seen.update({state, mirrored})
-            e_state = {fock.dict[state]: 1.0 + 0j}
+            mirror_index = fock.dict[mirrored]
+            seen[index] = True
+            seen[mirror_index] = True
+            e_state = {index: 1.0 + 0j}
             if mirrored == state:
-                columns[1].append(e_state)  # antisymmetric partner vanishes
+                if 1 in columns:
+                    columns[1].append(e_state)  # antisymmetric partner vanishes
             else:
-                e_mirror = {fock.dict[mirrored]: 1.0 + 0j}
-                for parity in (1, -1):
+                e_mirror = {mirror_index: 1.0 + 0j}
+                for parity in parities:
                     columns[parity].append(_combine(e_state, e_mirror, parity))
-        for parity in (1, -1):
+        for parity in parities:
             self._add_sector(SectorLabel(0, parity), columns[parity])
 
 

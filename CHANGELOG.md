@@ -35,6 +35,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `log(1 / hbar_eff)`, the `2 lambda_s -> lambda_s` crossover sharpens in
   *time* as `hbar_eff -> 0` instead of appearing as a monotone
   fixed-clock-time step in `hbar_eff`.
+- Targeted symmetry-sector construction, lift helper and sector observables
+  (issue #69): `SymmetrySectors(..., labels=[SectorLabel(0, 1)])` builds only
+  the requested sectors in canonical order, `SymmetrySectors.fock` /
+  `.periodic` are public read attributes, `SymmetrySectors.lift` is the
+  validated inverse of `to_sector`, and `SectorObservables` accepts sector
+  states with the six `StateObservables` quantities while reconstructing the
+  one-body density matrix from translation-/reflection-inequivalent pairs
+  (pinned by a counting test: 3 pair expectations instead of `L**2 = 36` at
+  L = 6, reflection sector). On the unit-filling L = 12 ring the
+  `(k=0, parity=+1)` sectors have dimensions 29624 / 56822 / 104468 and the
+  reproducible `benchmarks/large_l_scaling.py` sweep (U/J = 0, 4, 8) finishes
+  in 73.7 s total with residual <= 2.34e-9 and 3.15 GB peak RSS (16-core
+  x86-64 host, numpy 2.5.4, scipy 1.18.1, CPython 3.14.4).
 - On-demand entry subsets for `StateObservables.one_body_density_matrix`
   (issue #52): `pairs=` builds and evaluates only the requested `(i, j)`
   entries via a subset CSR stack, returning a 1-D array of gamma values in
@@ -115,6 +128,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   chaotic agreement degrades with the horizon.
 
 ### Changed
+- `FixedNFockSpace` now enumerates the fixed-N basis in linear time while
+  preserving the exact lexicographic order, `fockSpace`/`fockArray`/`dict`
+  API; `FixedNFockSpace(11, 12)` (705432 states) builds in 0.50 s, where the
+  quadratic tuple accumulation previously exceeded 120 s. `_pair_matrix`,
+  `Correlator`, `Hopping` and the generic `Hamiltonian` quartic builder use
+  vectorized transitions plus combinatorial ranking instead of per-state
+  Python loops; L = 12, N = 12 `Hopping` assembly measured 11.46 s before and
+  1.67 s after on the same host, with bit-for-bit matrix layout/values on the
+  tested bases (issue #69).
 - `StateObservables` builds its pair stack lazily, on the first
   gamma-consuming call instead of in `__init__` (issue #52). Binding and
   occupation-only calls (`density_profile`, `pair_correlation`,
